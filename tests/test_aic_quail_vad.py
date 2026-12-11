@@ -212,7 +212,7 @@ class TestAICQuailVADAnalyzer(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(analyzer._model_download_dir, custom)
 
     def test_legacy_vad_params_warn_and_are_ignored(self):
-        """The released SDK-side VAD knobs are accepted but deprecated/ignored."""
+        """Without SDK speech detection the SDK-side VAD knobs warn and are ignored."""
         for param, value in (
             ("speech_hold_duration", 0.08),
             ("minimum_speech_duration", 0.05),
@@ -222,8 +222,32 @@ class TestAICQuailVADAnalyzer(unittest.IsolatedAsyncioTestCase):
             # so a regression that warns with the wrong param name is caught.
             with self.assertWarnsRegex(DeprecationWarning, param):
                 analyzer, _ = self._create_analyzer(**{param: value})
-            # Accepted-but-ignored: not stashed anywhere on the instance.
-            self.assertFalse(hasattr(analyzer, f"_pending_{param}"))
+            self._initialize_at(analyzer, 16000)
+            self.assertEqual(self.mock_vad.vad_ctx.parameters_set, [])
+
+    def test_sdk_speech_detection_applies_vad_params_without_warning(self):
+        """With SDK speech detection the knobs tune the SDK's post-processing."""
+        import warnings
+
+        from aic_sdk import VadParameter
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            analyzer, _ = self._create_analyzer(
+                use_sdk_speech_detection=True,
+                speech_hold_duration=0.08,
+                minimum_speech_duration=0.05,
+                sensitivity=0.7,
+            )
+        self._initialize_at(analyzer, 16000)
+        self.assertEqual(
+            self.mock_vad.vad_ctx.parameters_set,
+            [
+                (VadParameter.SpeechHoldDuration, 0.08),
+                (VadParameter.MinimumSpeechDuration, 0.05),
+                (VadParameter.Sensitivity, 0.7),
+            ],
+        )
 
     def test_no_deprecation_warning_without_legacy_params(self):
         """Constructing without the legacy params emits no DeprecationWarning."""
@@ -467,6 +491,17 @@ class TestAICQuailVADAnalyzer(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(confidence, 0.42)
         self.assertEqual(len(self.mock_vad.process_calls), 1)
         self.assertEqual(self.mock_vad.process_calls[0].shape, (160,))
+
+    def test_voice_confidence_reports_sdk_speech_decision(self):
+        """With SDK speech detection the SDK's decision wins over the raw probability."""
+        analyzer, _ = self._create_analyzer(use_sdk_speech_detection=True)
+        self._initialize_at(analyzer, 16000)
+        self.mock_vad.vad_ctx.raw_probability = 0.1
+        self.mock_vad.vad_ctx.speech_detected = True
+        self.assertEqual(analyzer.voice_confidence(b"\x00" * 320), 1.0)
+        self.mock_vad.vad_ctx.raw_probability = 0.9
+        self.mock_vad.vad_ctx.speech_detected = False
+        self.assertEqual(analyzer.voice_confidence(b"\x00" * 320), 0.0)
 
     def test_voice_confidence_reports_high_and_low(self):
         """High raw probability ≈ speech, low ≈ silence — both pass through."""

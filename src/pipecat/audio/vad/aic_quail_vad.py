@@ -23,6 +23,7 @@ from aic_sdk import (
     ProcessorConfig,
     Vad,
     VadContext,
+    VadParameter,
     # Exported at runtime but absent from aic-sdk's type stub.
     set_sdk_id,  # type: ignore[attr-defined]
 )
@@ -55,6 +56,13 @@ class AICQuailVADAnalyzer(VADAnalyzer):
     so the SDK's own VAD post-processing (sensitivity thresholding, speech-hold)
     is bypassed — Pipecat owns the thresholding.
 
+    With ``use_sdk_speech_detection=True`` the analyzer instead returns the
+    SDK's post-processed decision (:meth:`aic_sdk.VadContext.is_speech_detected`)
+    as ``1.0``/``0.0``, tuned by ``sensitivity``, ``speech_hold_duration`` and
+    ``minimum_speech_duration``. No single ``VADParams.confidence`` reproduces
+    that smoothing, so this keeps the detection behavior of Pipecat 1.4 and
+    earlier.
+
     The analyzer reads whatever audio the pipeline feeds it. When
     :class:`pipecat.audio.filters.aic_filter.AICFilter` is installed as the
     transport's ``audio_in_filter``, that audio has already been enhanced,
@@ -82,6 +90,7 @@ class AICQuailVADAnalyzer(VADAnalyzer):
         speech_hold_duration: float | None = None,
         minimum_speech_duration: float | None = None,
         sensitivity: float | None = None,
+        use_sdk_speech_detection: bool = False,
         sample_rate: int | None = None,
         params: VADParams | None = None,
     ) -> None:
@@ -101,27 +110,19 @@ class AICQuailVADAnalyzer(VADAnalyzer):
                 ``model_id`` when set.
             model_download_dir: Directory for downloaded models. Defaults to
                 ``~/.cache/pipecat/aic-models``.
-            speech_hold_duration: Deprecated; no longer used. Speech timing is
-                governed by Pipecat's ``VADParams``.
-
-                .. deprecated:: 1.5.0
-                    Use :class:`VADParams` (``start_secs``/``stop_secs``) instead.
-                    ``speech_hold_duration`` is ignored and will be removed in 2.0.0.
-
-            minimum_speech_duration: Deprecated; no longer used. Speech timing is
-                governed by Pipecat's ``VADParams``.
-
-                .. deprecated:: 1.5.0
-                    Use :class:`VADParams` (``start_secs``/``stop_secs``) instead.
-                    ``minimum_speech_duration`` is ignored and will be removed in 2.0.0.
-
-            sensitivity: Deprecated; no longer used. The speech-probability
-                threshold is now governed by Pipecat's ``VADParams.confidence``.
-
-                .. deprecated:: 1.5.0
-                    Use :class:`VADParams` (``confidence``) instead. ``sensitivity``
-                    is ignored and will be removed in 2.0.0.
-
+            speech_hold_duration: The SDK's ``VadParameter.SpeechHoldDuration``:
+                seconds speech keeps being reported after it stops. Only applies
+                with ``use_sdk_speech_detection=True``.
+            minimum_speech_duration: The SDK's
+                ``VadParameter.MinimumSpeechDuration``: seconds of speech needed
+                before it is reported. Only applies with
+                ``use_sdk_speech_detection=True``.
+            sensitivity: The SDK's ``VadParameter.Sensitivity``: the speech
+                probability threshold in ``[0.0, 1.0]``. Only applies with
+                ``use_sdk_speech_detection=True``; otherwise the threshold is
+                ``VADParams.confidence``.
+            use_sdk_speech_detection: Report the SDK's post-processed speech
+                decision instead of the raw probability. Defaults to ``False``.
             sample_rate: Initial sample rate; the pipeline will set this via
                 :meth:`set_sample_rate` once the transport rate is known.
             params: Optional :class:`VADParams` for the base state machine.
@@ -137,18 +138,26 @@ class AICQuailVADAnalyzer(VADAnalyzer):
 
         super().__init__(sample_rate=sample_rate, params=params)
 
-        # These SDK-side knobs only affected the post-processed ``is_speech_detected``
-        # path, which the raw-probability ``voice_confidence`` no longer uses. They are
-        # accepted-but-ignored for one release cycle; gating now lives in ``VADParams``.
-        for _name, _value in (
-            ("speech_hold_duration", speech_hold_duration),
-            ("minimum_speech_duration", minimum_speech_duration),
-            ("sensitivity", sensitivity),
+        self._use_sdk_speech_detection = use_sdk_speech_detection
+        self._sdk_vad_parameters: list[tuple[VadParameter, float]] = []
+        for _name, _parameter, _value in (
+            ("speech_hold_duration", VadParameter.SpeechHoldDuration, speech_hold_duration),
+            (
+                "minimum_speech_duration",
+                VadParameter.MinimumSpeechDuration,
+                minimum_speech_duration,
+            ),
+            ("sensitivity", VadParameter.Sensitivity, sensitivity),
         ):
-            if _value is not None:
+            if _value is None:
+                continue
+            if use_sdk_speech_detection:
+                self._sdk_vad_parameters.append((_parameter, _value))
+            else:
+                # Only the SDK's post-processed decision uses these knobs.
                 warn_deprecated(
-                    f"`AICQuailVADAnalyzer.{_name}` is deprecated since 1.5.0 and will "
-                    "be removed in 2.0.0. Use `VADParams` instead.",
+                    f"`AICQuailVADAnalyzer.{_name}` is ignored unless "
+                    "`use_sdk_speech_detection=True`. Use `VADParams` instead.",
                     stacklevel=2,
                 )
 
@@ -233,6 +242,12 @@ class AICQuailVADAnalyzer(VADAnalyzer):
                 logger.debug(f"Old Vad termination failed during re-init: {e}")
 
         vad_ctx = vad.get_context()
+        # Per-parameter so one SDK rejection doesn't drop the rest.
+        for parameter, value in self._sdk_vad_parameters:
+            try:
+                vad_ctx.set_parameter(parameter, value)
+            except Exception as e:  # noqa: BLE001 - one bad param shouldn't drop the others
+                logger.warning(f"AIC VAD parameter {parameter} application failed: {e}")
         self._vad = vad
         self._vad_ctx = vad_ctx
         self._frames_per_block = block_size
@@ -292,9 +307,10 @@ class AICQuailVADAnalyzer(VADAnalyzer):
                 :meth:`num_frames_required` samples.
 
         Returns:
-            The model's raw speech probability in ``[0.0, 1.0]``. The base
-            :class:`VADAnalyzer` compares this against ``VADParams.confidence``
-            to decide speech. Returns ``0.0`` if the VAD is not yet initialized
+            The model's raw speech probability in ``[0.0, 1.0]``, or the SDK's
+            speech decision as ``1.0``/``0.0`` with ``use_sdk_speech_detection``.
+            The base :class:`VADAnalyzer` compares this against
+            ``VADParams.confidence`` to decide speech. Returns ``0.0`` if the VAD is not yet initialized
             (i.e. :meth:`set_sample_rate` has not run), if the buffer size does
             not match the expected window, or if an SDK inference error occurs.
         """
@@ -318,6 +334,8 @@ class AICQuailVADAnalyzer(VADAnalyzer):
             # Successful inference re-arms the error latch so a fresh error
             # after a recovery is reported at ERROR rather than buried at DEBUG.
             self._inference_error_logged = False
+            if self._use_sdk_speech_detection:
+                return 1.0 if self._vad_ctx.is_speech_detected() else 0.0
             # Raw model probability (no SDK post-processing); clamp defensively
             # to the [0.0, 1.0] the VADAnalyzer state machine expects.
             probability = float(self._vad_ctx.raw_vad_probability())
